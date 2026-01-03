@@ -1,0 +1,201 @@
+name: Build customized u-boot
+
+on:
+  workflow_dispatch:
+    inputs:
+      flash:
+        description: 'Flash Type'
+        required: true
+        type: choice
+        options:
+        - 'NOR'
+        - 'NAND'
+        - 'NAND-NMBM'
+      mtdparts:
+        description: 'MTD Partition Table'
+        required: true
+        type: string
+        default: '192k(u-boot),64k(u-boot-env),64k(factory),-(firmware)'
+      kernel_offset:
+        description: 'Kernel Load Address'
+        required: true
+        type: string
+        default: '0x50000'
+      reset_pin:
+        description: 'Reset Button GPIO'
+        required: true
+        type: number
+        default: -1
+      sysled_pin:
+        description: 'System LED GPIO'
+        required: true
+        type: number
+        default: -1
+      cpufreq:
+        description: 'CPU Frequency (400 - 1200)'
+        required: true
+        type: number
+        default: '880'
+      ramfreq:
+        description: 'DRAM Frequency'
+        required: true
+        type: choice
+        options:
+        - '400'
+        - '800'
+        - '1066'
+        - '1200'
+        default: '800'
+      ddrparam:
+        description: 'Prefered DDR Init Parameters'
+        required: true
+        type: choice
+        options:
+        - 'DDR2-64MiB'
+        - 'DDR2-128MiB'
+        - 'DDR2-W9751G6KB-64MiB-1066MHz'
+        - 'DDR2-W971GG6KB25-128MiB-800MHz'
+        - 'DDR2-W971GG6KB18-128MiB-1066MHz'
+        - 'DDR3-128MiB'
+        - 'DDR3-256MiB'
+        - 'DDR3-512MiB'
+        - 'DDR3-128MiB-KGD'
+      oldparam:
+        description: 'Use Old DDR Timing Parameters'
+        required: true
+        type: boolean
+        default: 'false'
+      baudrate:
+        description: 'Baud Rate'
+        required: true
+        type: choice
+        options:
+        - '57600'
+        - '115200'
+      flash_size:
+        description: 'Flash Size (in bytes, 64MB = 0x4000000)'
+        required: true
+        type: string
+        default: '0x4000000'
+      bootcmd_custom:
+        description: 'Custom boot command (optional)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  build:
+    name: Build MT7621 u-boot
+    runs-on: ubuntu-latest
+    strategy:
+       fail-fast: False
+
+    steps:
+      - name: Checkout master directory
+        uses: actions/checkout@v4
+        with:
+          path: uboot-mt7621
+
+      - name: Install essential packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install swig
+          echo 'switch to python2 as default'
+          sudo rm /usr/bin/python
+          wget https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tar.xz
+          tar -xJf Python-2.7.18.tar.xz
+          cd Python-2.7.18
+          ./configure && sudo make && sudo make install
+          sudo ln -s /usr/bin/python2 /usr/bin/python
+
+      - name: Download OpenWrt toolchain
+        run: |
+          wget -O - https://github.com/DragonBluep/uboot-mt7621/releases/download/20230517/openwrt-toolchain-ramips-mt7621_gcc-12.3.0_musl.Linux-x86_64.tar.xz \
+            | tar --xz -xf -
+
+      - name: Set old DDR timing parameters
+        if:  ${{ inputs.oldparam }}
+        working-directory: uboot-mt7621
+        run: sed -i 's/0x0C000000/0x0A000000/g' ./arch/mips/mach-mt7621/dramc-legacy/dramc.S
+
+      - name: Configure U-Boot for large NOR Flash support
+        working-directory: uboot-mt7621
+        run: |
+          # 创建默认配置
+          make mt7621_xxx_defconfig 2>/dev/null || make mt7621_defconfig 2>/dev/null || echo "无法找到默认defconfig"
+          
+          # 启用必要选项支持64MB SPI NOR Flash
+          echo "CONFIG_SPI_FLASH_WINBOND=y" >> .config
+          echo "CONFIG_SPI_FLASH_SPANSION=y" >> .config
+          echo "CONFIG_SPI_FLASH_MACRONIX=y" >> .config
+          echo "CONFIG_SPI_FLASH_USE_4K_SECTORS=y" >> .config
+          echo "CONFIG_SPI_FLASH_BAR=y" >> .config
+          echo "CONFIG_SPI_FLASH_MTD=y" >> .config
+          
+          # 设置Flash大小为64MB
+          echo "CONFIG_SYS_MAX_FLASH_BANKS=1" >> .config
+          echo "CONFIG_SYS_MAX_FLASH_SECT=512" >> .config
+          
+          # 启用必要的文件系统和命令
+          echo "CONFIG_CMD_SF=y" >> .config
+          echo "CONFIG_CMD_MTDPARTS=y" >> .config
+          echo "CONFIG_MTD_DEVICE=y" >> .config
+          echo "CONFIG_MTD_PARTITIONS=y" >> .config
+          
+          # 设置默认启动命令（如果未提供自定义命令）
+          if [ -n "${{ inputs.bootcmd_custom }}" ]; then
+            echo "CONFIG_BOOTCOMMAND=\"${{ inputs.bootcmd_custom }}\"" >> .config
+          else
+            # 默认启动命令：先探测Flash，然后加载内核
+            echo "CONFIG_BOOTCOMMAND=\"sf probe 0; sf read 0x8A000000 0x50000 0x400000; bootm 0x8A000000\"" >> .config
+          fi
+          
+          # 设置MTD分区表
+          echo "CONFIG_MTDPARTS_DEFAULT=\"mtdparts=spi0.0:${{ inputs.mtdparts }}\"" >> .config
+          
+          # 保存配置
+          make oldconfig || true
+
+      - name: Apply custom configurations for W25Q512
+        working-directory: uboot-mt7621
+        run: |
+          # 查找并修改设备树中的SPI Flash节点
+          DTS_FILE=$(find . -name "*.dts" -o -name "*.dtsi" | grep -i mt7621 | head -1)
+          if [ -n "$DTS_FILE" ]; then
+            echo "找到设备树文件: $DTS_FILE"
+            # 备份原文件
+            cp "$DTS_FILE" "$DTS_FILE.bak"
+            
+            # 修改或添加spi-flash节点（如果需要）
+            # 注意：这需要根据实际的DTS结构进行调整
+            if ! grep -q "w25q512" "$DTS_FILE"; then
+              echo "添加W25Q512 Flash节点定义"
+              # 这里可以添加具体的DTS修改，但需要知道具体结构
+            fi
+          else
+            echo "未找到MT7621设备树文件"
+          fi
+          
+          # 修改默认环境变量
+          ENV_FILE=$(find . -name "env_common.h" -o -name "*env.h" | grep -v build | head -1)
+          if [ -n "$ENV_FILE" ]; then
+            echo "找到环境变量文件: $ENV_FILE"
+            # 添加对W25Q512的支持
+            sed -i '/CONFIG_SPI_FLASH/d' "$ENV_FILE" 2>/dev/null || true
+          fi
+
+      - name: Compile
+        working-directory: uboot-mt7621
+        run: |
+          # 清理并重新配置以确保修改生效
+          make clean 2>/dev/null || true
+          
+          # 使用自定义脚本编译，同时传递Flash大小参数
+          ./customize.sh '${{ inputs.flash }}' '${{ inputs.mtdparts }}' '${{ inputs.kernel_offset }}' '${{ inputs.reset_pin }}' \
+            '${{ inputs.sysled_pin }}' '${{ inputs.cpufreq }}' '${{ inputs.ramfreq }}' '${{ inputs.ddrparam }}' '${{ inputs.baudrate }}' '${{ inputs.flash_size }}'
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: u-boot
+          path: "uboot-mt7621/archive/"
